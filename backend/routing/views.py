@@ -417,7 +417,7 @@ def fetch_weather_batch(points):
             "wind_speed_unit": "mph",
             "precipitation_unit": "inch",
             "snowfall_unit": "inch",
-            "forecast_days": 3,
+            "forecast_days": 7,
             "timezone": "UTC",
         },
         timeout=45,
@@ -614,7 +614,7 @@ def build_route(
         forecast_series = []
 
         for hour_offset in range(49):
-            forecast_at = departure + timedelta(
+            forecast_at = eta + timedelta(
                 hours=hour_offset
             )
 

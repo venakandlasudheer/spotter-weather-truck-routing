@@ -1,6 +1,8 @@
+
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import math
+import time
 
 import requests
 
@@ -11,6 +13,9 @@ from rest_framework.response import Response
 OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+
+WEATHER_BATCH_SIZE = 20
+WEATHER_RETRIES = 3
 
 RANK = {
     "low": 0,
@@ -24,8 +29,49 @@ RANK = {
 UNAVAILABLE_SCORE = 4
 
 
+def request_with_retry(url, params=None, timeout=20):
+    """Retry temporary rate-limit and server errors."""
+    last_error = None
+
+    for attempt in range(WEATHER_RETRIES):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                timeout=timeout,
+            )
+
+            if response.status_code == 429 or response.status_code >= 500:
+                last_error = requests.HTTPError(
+                    f"HTTP {response.status_code}: {response.text[:200]}",
+                    response=response,
+                )
+
+                if attempt < WEATHER_RETRIES - 1:
+                    retry_after = response.headers.get("Retry-After")
+
+                    try:
+                        wait_seconds = float(retry_after)
+                    except (TypeError, ValueError):
+                        wait_seconds = 2 ** (attempt + 1)
+
+                    time.sleep(min(max(wait_seconds, 2), 15))
+                    continue
+
+            response.raise_for_status()
+            return response
+
+        except requests.RequestException as exc:
+            last_error = exc
+
+            if attempt < WEATHER_RETRIES - 1:
+                time.sleep(2 ** (attempt + 1))
+
+    raise last_error
+
+
 def geocode(place):
-    response = requests.get(
+    response = request_with_retry(
         GEOCODE_URL,
         params={
             "name": place,
@@ -35,7 +81,6 @@ def geocode(place):
         },
         timeout=15,
     )
-    response.raise_for_status()
 
     results = response.json().get("results") or []
 
@@ -47,6 +92,7 @@ def geocode(place):
     return {
         "lat": location["latitude"],
         "lon": location["longitude"],
+        "timezone": location.get("timezone"),
         "label": ", ".join(
             filter(
                 None,
@@ -61,7 +107,8 @@ def geocode(place):
 
 
 def get_timezone(lat, lon):
-    response = requests.get(
+    """Fallback only when geocoding does not return a timezone."""
+    response = request_with_retry(
         FORECAST_URL,
         params={
             "latitude": lat,
@@ -72,7 +119,6 @@ def get_timezone(lat, lon):
         },
         timeout=20,
     )
-    response.raise_for_status()
 
     timezone_name = response.json().get("timezone")
 
@@ -318,6 +364,13 @@ def sample_line(coords, spacing):
     return points, cumulative
 
 
+def weather_key(point):
+    return (
+        round(point["lat"], 3),
+        round(point["lon"], 3),
+    )
+
+
 def prepare_hourly_times(hourly):
     parsed = []
 
@@ -334,29 +387,100 @@ def prepare_hourly_times(hourly):
     return parsed
 
 
-def hourly_weather(lat, lon):
-    response = requests.get(
+def normalize_weather_response(data):
+    """Open-Meteo returns a list for multiple locations."""
+    if isinstance(data, list):
+        return data
+
+    return [data]
+
+
+def fetch_weather_batch(points):
+    """Fetch hourly forecasts for multiple coordinates in one API request."""
+    if not points:
+        return []
+
+    latitudes = ",".join(
+        str(round(point["lat"], 4))
+        for point in points
+    )
+
+    longitudes = ",".join(
+        str(round(point["lon"], 4))
+        for point in points
+    )
+
+    response = request_with_retry(
         FORECAST_URL,
         params={
-            "latitude": lat,
-            "longitude": lon,
+            "latitude": latitudes,
+            "longitude": longitudes,
             "hourly": "wind_speed_10m,precipitation,snowfall",
             "wind_speed_unit": "mph",
             "precipitation_unit": "inch",
+            "snowfall_unit": "inch",
             "forecast_days": 3,
             "timezone": "UTC",
         },
-        timeout=20,
+        timeout=45,
     )
 
-    response.raise_for_status()
+    return normalize_weather_response(response.json())
 
-    hourly = response.json().get("hourly", {})
 
-    return {
-        "hourly": hourly,
-        "parsed_times": prepare_hourly_times(hourly),
-    }
+def prepare_weather_cache(routes, spacing):
+    """
+    Collect all route checkpoints and fetch their weather in batches.
+    This avoids one weather API request per checkpoint.
+    """
+    unique_points = {}
+
+    for route in routes:
+        coordinates = route["geometry"]["coordinates"]
+        points, _ = sample_line(coordinates, spacing)
+
+        for point in points:
+            unique_points.setdefault(
+                weather_key(point),
+                point,
+            )
+
+    all_points = list(unique_points.values())
+    weather_cache = {}
+
+    for start in range(0, len(all_points), WEATHER_BATCH_SIZE):
+        batch = all_points[
+            start:start + WEATHER_BATCH_SIZE
+        ]
+
+        try:
+            results = fetch_weather_batch(batch)
+
+            if len(results) != len(batch):
+                raise ValueError(
+                    "Weather provider returned an unexpected number "
+                    "of locations."
+                )
+
+            for point, result in zip(batch, results):
+                hourly = result.get("hourly", {})
+
+                weather_cache[weather_key(point)] = {
+                    "hourly": hourly,
+                    "parsed_times": prepare_hourly_times(hourly),
+                }
+
+        except (
+            requests.RequestException,
+            ValueError,
+            TypeError,
+            KeyError,
+        ):
+            # Keep routes available even if a weather batch fails.
+            for point in batch:
+                weather_cache[weather_key(point)] = None
+
+    return weather_cache
 
 
 def nearest_hour(weather_data, when):
@@ -457,26 +581,6 @@ def risk_for(weather, load_lb):
     }
 
 
-def get_weather_for_point(point, shared_weather_cache):
-    key = (
-        round(point["lat"], 3),
-        round(point["lon"], 3),
-    )
-
-    if key not in shared_weather_cache:
-        try:
-            shared_weather_cache[key] = hourly_weather(
-                point["lat"],
-                point["lon"],
-            )
-        except requests.RequestException:
-            shared_weather_cache[key] = None
-        except (ValueError, TypeError, KeyError):
-            shared_weather_cache[key] = None
-
-    return shared_weather_cache[key]
-
-
 def build_route(
     route,
     idx,
@@ -498,9 +602,8 @@ def build_route(
             )
         )
 
-        weather_data = get_weather_for_point(
-            point,
-            shared_weather_cache,
+        weather_data = shared_weather_cache.get(
+            weather_key(point)
         )
 
         weather = nearest_hour(weather_data, eta)
@@ -509,7 +612,9 @@ def build_route(
         forecast_series = []
 
         for hour_offset in range(49):
-            forecast_at = departure + timedelta(hours=hour_offset)
+            forecast_at = departure + timedelta(
+                hours=hour_offset
+            )
 
             forecast_weather = nearest_hour(
                 weather_data,
@@ -688,11 +793,15 @@ def plan_routes(request):
         origin = geocode(origin_text)
         destination = geocode(destination_text)
 
-        origin_timezone = get_timezone(
-            origin["lat"],
-            origin["lon"],
-        )
+        origin_timezone = origin.get("timezone")
 
+        if not origin_timezone:
+            origin_timezone = get_timezone(
+                origin["lat"],
+                origin["lon"],
+            )
+
+        ZoneInfo(origin_timezone)
         origin["timezone"] = origin_timezone
 
         if departure_input.tzinfo is None:
@@ -704,7 +813,11 @@ def plan_routes(request):
 
         raw_routes = get_routes(origin, destination)
 
-        shared_weather_cache = {}
+        # Fetch weather for all route checkpoints in batches.
+        shared_weather_cache = prepare_weather_cache(
+            raw_routes,
+            spacing,
+        )
 
         routes = [
             build_route(
@@ -742,6 +855,9 @@ def plan_routes(request):
             "routes_generated": len(routes),
             "weather_locations_requested": len(
                 shared_weather_cache
+            ),
+            "weather_request_batches": math.ceil(
+                len(shared_weather_cache) / WEATHER_BATCH_SIZE
             ),
             "recommendation_basis": [
                 "Safety override: fewest no-travel miles",

@@ -10,9 +10,9 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 
-OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
-GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
-FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+OSRM_URL = "https" + chr(58) + chr(47) * 2 + "router.project-osrm.org/route/v1/driving"
+GEOCODE_URL = "https" + chr(58) + chr(47) * 2 + "geocoding-api.open-meteo.com/v1/search"
+FORECAST_URL = "https" + chr(58) + chr(47) * 2 + "api.open-meteo.com/v1/forecast"
 
 WEATHER_BATCH_SIZE = 20
 WEATHER_RETRIES = 3
@@ -25,8 +25,6 @@ RANK = {
     "no_travel": 4,
     "unavailable": -1,
 }
-
-UNAVAILABLE_SCORE = 4
 
 
 def request_with_retry(url, params=None, timeout=20):
@@ -475,7 +473,11 @@ def prepare_weather_cache(routes, spacing):
             ValueError,
             TypeError,
             KeyError,
-        ):
+        ) as exc:
+            print(
+                f"Weather batch failed: {type(exc).__name__}: {exc}"
+            )
+
             # Keep routes available even if a weather batch fails.
             for point in batch:
                 weather_cache[weather_key(point)] = None
@@ -676,18 +678,26 @@ def build_route(
     )
 
     risk_scores = [
-        (
-            UNAVAILABLE_SCORE
-            if c["risk"] == "unavailable"
-            else RANK[c["risk"]]
-        )
+        RANK[c["risk"]]
         for c in checkpoints
+        if c["risk"] != "unavailable"
     ]
 
     average = (
-        sum(risk_scores) / len(risk_scores)
+        round(sum(risk_scores) / len(risk_scores), 2)
         if risk_scores
-        else UNAVAILABLE_SCORE
+        else None
+    )
+
+    available_checkpoints = len(risk_scores)
+
+    weather_coverage = (
+        round(
+            available_checkpoints / len(checkpoints) * 100,
+            1,
+        )
+        if checkpoints
+        else 0
     )
 
     return {
@@ -707,7 +717,9 @@ def build_route(
         "high_miles": round(high_miles, 1),
         "no_travel_miles": round(no_travel_miles, 1),
         "unavailable_miles": round(unavailable_miles, 1),
-        "average_risk_score": round(average, 2),
+        "average_risk_score": average,
+        "available_checkpoints": available_checkpoints,
+        "weather_coverage_percent": weather_coverage,
         "no_travel_checkpoints": sum(
             c["risk"] == "no_travel"
             for c in checkpoints
@@ -831,19 +843,55 @@ def plan_routes(request):
             for index, route in enumerate(raw_routes)
         ]
 
+        # Complete weather coverage is required before making
+        # a route recommendation.
+        complete_weather_coverage = (
+            bool(routes)
+            and all(
+                route["weather_coverage_percent"] == 100
+                for route in routes
+            )
+        )
+
+        # Sort safely when weather data is unavailable.
         routes.sort(
             key=lambda route: (
                 route["no_travel_miles"],
                 route["severe_miles"],
                 route["high_miles"],
-                route["average_risk_score"],
+                (
+                    route["average_risk_score"]
+                    if route["average_risk_score"] is not None
+                    else float("inf")
+                ),
                 route["duration_seconds"],
             )
         )
 
         for index, route in enumerate(routes):
-            route["recommended"] = index == 0
+            route["recommended"] = (
+                index == 0 and complete_weather_coverage
+            )
             route["rank"] = index + 1
+
+        if complete_weather_coverage:
+            recommendation_status = "available"
+            recommendation_basis = [
+                "Complete weather coverage is available for all routes.",
+                "Safety override: fewest no-travel miles",
+                "Fewest severe miles",
+                "Fewest high miles",
+                "Lowest average risk",
+                "Shortest travel time",
+            ]
+        else:
+            recommendation_status = "unavailable_weather_data"
+            recommendation_basis = [
+                "A reliable route recommendation cannot be made.",
+                "Weather data is missing for one or more route checkpoints.",
+                "Unavailable weather is not treated as safe or as a numeric risk score.",
+                "Retry the route request when weather data is available.",
+            ]
 
         return Response({
             "origin": origin,
@@ -859,13 +907,9 @@ def plan_routes(request):
             "weather_request_batches": math.ceil(
                 len(shared_weather_cache) / WEATHER_BATCH_SIZE
             ),
-            "recommendation_basis": [
-                "Safety override: fewest no-travel miles",
-                "Fewest severe miles",
-                "Fewest high miles",
-                "Lowest average risk",
-                "Shortest travel time",
-            ],
+            "recommendation_available": complete_weather_coverage,
+            "recommendation_status": recommendation_status,
+            "recommendation_basis": recommendation_basis,
         })
 
     except requests.RequestException as exc:

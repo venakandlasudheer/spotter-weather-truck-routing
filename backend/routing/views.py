@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import math
 import time
+import threading
 
 import requests
 
@@ -14,7 +15,10 @@ OSRM_URL = "https" + chr(58) + chr(47) * 2 + "router.project-osrm.org/route/v1/d
 GEOCODE_URL = "https" + chr(58) + chr(47) * 2 + "geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https" + chr(58) + chr(47) * 2 + "api.open-meteo.com/v1/forecast"
 
-WEATHER_BATCH_SIZE = 20
+WEATHER_BATCH_SIZE = 50
+WEATHER_CACHE_TTL_SECONDS = 3600
+WEATHER_CACHE = {}
+WEATHER_CACHE_LOCK = threading.Lock()
 WEATHER_RETRIES = 3
 
 RANK = {
@@ -428,8 +432,8 @@ def fetch_weather_batch(points):
 
 def prepare_weather_cache(routes, spacing):
     """
-    Collect all route checkpoints and fetch their weather in batches.
-    This avoids one weather API request per checkpoint.
+    Collect route checkpoints and fetch missing weather in batches.
+    Reuse successful weather responses for one hour.
     """
     unique_points = {}
 
@@ -438,18 +442,34 @@ def prepare_weather_cache(routes, spacing):
         points, _ = sample_line(coordinates, spacing)
 
         for point in points:
-            unique_points.setdefault(
-                weather_key(point),
-                point,
-            )
+            unique_points.setdefault(weather_key(point), point)
 
     all_points = list(unique_points.values())
     weather_cache = {}
+    missing_points = []
 
-    for start in range(0, len(all_points), WEATHER_BATCH_SIZE):
-        batch = all_points[
-            start:start + WEATHER_BATCH_SIZE
+    now = time.monotonic()
+
+    with WEATHER_CACHE_LOCK:
+        expired_keys = [
+            key for key, (expires_at, _) in WEATHER_CACHE.items()
+            if expires_at <= now
         ]
+
+        for key in expired_keys:
+            WEATHER_CACHE.pop(key, None)
+
+        for point in all_points:
+            key = weather_key(point)
+            cached = WEATHER_CACHE.get(key)
+
+            if cached is not None:
+                weather_cache[key] = cached[1]
+            else:
+                missing_points.append(point)
+
+    for start in range(0, len(missing_points), WEATHER_BATCH_SIZE):
+        batch = missing_points[start:start + WEATHER_BATCH_SIZE]
 
         try:
             results = fetch_weather_batch(batch)
@@ -463,10 +483,19 @@ def prepare_weather_cache(routes, spacing):
             for point, result in zip(batch, results):
                 hourly = result.get("hourly", {})
 
-                weather_cache[weather_key(point)] = {
+                weather_data = {
                     "hourly": hourly,
                     "parsed_times": prepare_hourly_times(hourly),
                 }
+
+                key = weather_key(point)
+                weather_cache[key] = weather_data
+
+                with WEATHER_CACHE_LOCK:
+                    WEATHER_CACHE[key] = (
+                        time.monotonic() + WEATHER_CACHE_TTL_SECONDS,
+                        weather_data,
+                    )
 
         except (
             requests.RequestException,
@@ -478,7 +507,7 @@ def prepare_weather_cache(routes, spacing):
                 f"Weather batch failed: {type(exc).__name__}: {exc}"
             )
 
-            # Keep routes available even if a weather batch fails.
+            # Do not cache failures. A later request can try again.
             for point in batch:
                 weather_cache[weather_key(point)] = None
 

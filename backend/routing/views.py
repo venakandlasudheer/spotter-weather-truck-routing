@@ -15,11 +15,18 @@ OSRM_URL = "https" + chr(58) + chr(47) * 2 + "router.project-osrm.org/route/v1/d
 GEOCODE_URL = "https" + chr(58) + chr(47) * 2 + "geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https" + chr(58) + chr(47) * 2 + "api.open-meteo.com/v1/forecast"
 
-WEATHER_BATCH_SIZE = 50
+WEATHER_BATCH_SIZE = 20
+WEATHER_RETRIES = 3
 WEATHER_CACHE_TTL_SECONDS = 3600
+WEATHER_BATCH_PAUSE_SECONDS = 1.5
+
+# Serialize Open-Meteo requests within this Python process.
+WEATHER_API_LOCK = threading.Lock()
+
+# Cache successful weather responses for one hour.
 WEATHER_CACHE = {}
 WEATHER_CACHE_LOCK = threading.Lock()
-WEATHER_RETRIES = 3
+
 
 RANK = {
     "low": 0,
@@ -32,42 +39,45 @@ RANK = {
 
 
 def request_with_retry(url, params=None, timeout=20):
-    """Retry temporary rate-limit and server errors."""
+    """Send Open-Meteo requests one at a time and retry temporary errors."""
     last_error = None
 
-    for attempt in range(WEATHER_RETRIES):
-        try:
-            response = requests.get(
-                url,
-                params=params,
-                timeout=timeout,
-            )
-
-            if response.status_code == 429 or response.status_code >= 500:
-                last_error = requests.HTTPError(
-                    f"HTTP {response.status_code}: {response.text[:200]}",
-                    response=response,
+    # Keep the lock while retrying so another request from this process
+    # does not hit Open-Meteo at the same time.
+    with WEATHER_API_LOCK:
+        for attempt in range(WEATHER_RETRIES):
+            try:
+                response = requests.get(
+                    url,
+                    params=params,
+                    timeout=timeout,
                 )
 
+                if response.status_code == 429 or response.status_code >= 500:
+                    last_error = requests.HTTPError(
+                        f"HTTP {response.status_code}: {response.text[:200]}",
+                        response=response,
+                    )
+
+                    if attempt < WEATHER_RETRIES - 1:
+                        retry_after = response.headers.get("Retry-After")
+
+                        try:
+                            wait_seconds = float(retry_after)
+                        except (TypeError, ValueError):
+                            wait_seconds = 5 * (attempt + 1)
+
+                        time.sleep(min(max(wait_seconds, 5), 30))
+                        continue
+
+                response.raise_for_status()
+                return response
+
+            except requests.RequestException as exc:
+                last_error = exc
+
                 if attempt < WEATHER_RETRIES - 1:
-                    retry_after = response.headers.get("Retry-After")
-
-                    try:
-                        wait_seconds = float(retry_after)
-                    except (TypeError, ValueError):
-                        wait_seconds = 2 ** (attempt + 1)
-
-                    time.sleep(min(max(wait_seconds, 2), 15))
-                    continue
-
-            response.raise_for_status()
-            return response
-
-        except requests.RequestException as exc:
-            last_error = exc
-
-            if attempt < WEATHER_RETRIES - 1:
-                time.sleep(2 ** (attempt + 1))
+                    time.sleep(5 * (attempt + 1))
 
     raise last_error
 
@@ -432,8 +442,8 @@ def fetch_weather_batch(points):
 
 def prepare_weather_cache(routes, spacing):
     """
-    Collect route checkpoints and fetch missing weather in batches.
-    Reuse successful weather responses for one hour.
+    Collect all route checkpoints and fetch weather in batches.
+    Reuse successful results from the one-hour process cache.
     """
     unique_points = {}
 
@@ -442,18 +452,22 @@ def prepare_weather_cache(routes, spacing):
         points, _ = sample_line(coordinates, spacing)
 
         for point in points:
-            unique_points.setdefault(weather_key(point), point)
+            unique_points.setdefault(
+                weather_key(point),
+                point,
+            )
 
     all_points = list(unique_points.values())
     weather_cache = {}
     missing_points = []
+    current_time = time.time()
 
-    now = time.monotonic()
-
+    # Read the shared cache and remove expired entries.
     with WEATHER_CACHE_LOCK:
         expired_keys = [
-            key for key, (expires_at, _) in WEATHER_CACHE.items()
-            if expires_at <= now
+            key
+            for key, entry in WEATHER_CACHE.items()
+            if current_time - entry["cached_at"] > WEATHER_CACHE_TTL_SECONDS
         ]
 
         for key in expired_keys:
@@ -461,15 +475,18 @@ def prepare_weather_cache(routes, spacing):
 
         for point in all_points:
             key = weather_key(point)
-            cached = WEATHER_CACHE.get(key)
+            cached_entry = WEATHER_CACHE.get(key)
 
-            if cached is not None:
-                weather_cache[key] = cached[1]
+            if cached_entry:
+                weather_cache[key] = cached_entry["data"]
             else:
                 missing_points.append(point)
 
+    # Fetch only locations that are not already cached.
     for start in range(0, len(missing_points), WEATHER_BATCH_SIZE):
-        batch = missing_points[start:start + WEATHER_BATCH_SIZE]
+        batch = missing_points[
+            start:start + WEATHER_BATCH_SIZE
+        ]
 
         try:
             results = fetch_weather_batch(batch)
@@ -479,6 +496,8 @@ def prepare_weather_cache(routes, spacing):
                     "Weather provider returned an unexpected number "
                     "of locations."
                 )
+
+            successful_entries = {}
 
             for point, result in zip(batch, results):
                 hourly = result.get("hourly", {})
@@ -491,11 +510,14 @@ def prepare_weather_cache(routes, spacing):
                 key = weather_key(point)
                 weather_cache[key] = weather_data
 
-                with WEATHER_CACHE_LOCK:
-                    WEATHER_CACHE[key] = (
-                        time.monotonic() + WEATHER_CACHE_TTL_SECONDS,
-                        weather_data,
-                    )
+                successful_entries[key] = {
+                    "data": weather_data,
+                    "cached_at": time.time(),
+                }
+
+            # Store only successful results.
+            with WEATHER_CACHE_LOCK:
+                WEATHER_CACHE.update(successful_entries)
 
         except (
             requests.RequestException,
@@ -507,9 +529,14 @@ def prepare_weather_cache(routes, spacing):
                 f"Weather batch failed: {type(exc).__name__}: {exc}"
             )
 
-            # Do not cache failures. A later request can try again.
+            # Keep routes available even if a weather batch fails.
+            # Failed results are not stored in the shared cache.
             for point in batch:
                 weather_cache[weather_key(point)] = None
+
+        # Give the external API a short break between batches.
+        if start + WEATHER_BATCH_SIZE < len(missing_points):
+            time.sleep(WEATHER_BATCH_PAUSE_SECONDS)
 
     return weather_cache
 
